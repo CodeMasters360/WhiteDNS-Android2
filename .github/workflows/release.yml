@@ -1,10 +1,16 @@
 name: Official Release
-
 on:
-  push:
-    tags:
-      - "*"
   workflow_dispatch:
+
+# Required repository secrets:
+# - ANDROID_SIGNING_KEYSTORE_BASE64
+# - ANDROID_SIGNING_STORE_PASSWORD
+# - ANDROID_SIGNING_KEY_ALIAS
+# - ANDROID_SIGNING_KEY_PASSWORD
+
+# Triggers intentionally removed as requested.
+# Note: GitHub Actions requires a non-empty `on:` block (e.g., `workflow_dispatch:`)
+# to parse and allow manual runs in the Actions tab.
 
 permissions:
   contents: write
@@ -32,62 +38,48 @@ jobs:
           echo ">>> Adding upstream remote and fetching latest changes..."
           git remote add upstream "${UPSTREAM_REPO}" || git remote set-url upstream "${UPSTREAM_REPO}"
           git fetch upstream --tags --force
-          
-          # Detect upstream default branch (e.g. main or master)
-          UPSTREAM_BRANCH=$(git remote show upstream | sed -n '/HEAD branch/s/.*: //p')
+
+          UPSTREAM_BRANCH="$(git remote show upstream | sed -n '/HEAD branch/s/.*: //p')"
+          if [[ -z "${UPSTREAM_BRANCH}" ]]; then
+            echo "::error::Failed to detect upstream default branch."
+            exit 1
+          fi
           echo ">>> Upstream default branch: ${UPSTREAM_BRANCH}"
-          
-          # Hard reset working directory to latest upstream commit
+
           echo ">>> Syncing working tree to upstream/${UPSTREAM_BRANCH}..."
           git reset --hard "upstream/${UPSTREAM_BRANCH}"
 
-      - name: Fetch and set up native DNS dependencies
+      - name: Initialize pinned upstream submodules
         run: |
           set -euo pipefail
-          mkdir -p third_party
+          echo ">>> Syncing and checking out pinned submodule commits..."
+          git submodule sync --recursive
+          git submodule update --init --recursive --force
 
-          echo ">>> 1. Cloning latest CottenDns..."
-          rm -rf third_party/CottenDns third_party/CottenDNS
-          git clone https://github.com/WhiteDNS/CottenDns.git third_party/CottenDns
-          ln -s CottenDns third_party/CottenDNS
-
-          echo ">>> 2. Cloning latest StormDNS..."
-          rm -rf third_party/StormDNS third_party/StormDns
-          git clone https://github.com/iampedii/StormDNS.git third_party/StormDNS
-          ln -s StormDNS third_party/StormDns
-
-          echo ">>> 3. Syncing remaining submodules (e.g. Soar engine)..."
-          git submodule sync --recursive || true
-          git submodule update --init --recursive --force || true
-
-          echo "=== Latest Commit Hashes Used ==="
-          (cd third_party/CottenDns && echo "CottenDns at: $(git rev-parse --short HEAD)")
-          (cd third_party/StormDNS && echo "StormDNS at: $(git rev-parse --short HEAD)")
+          echo "=== Pinned Submodule Commits Used ==="
+          git submodule status --recursive
 
       - name: Resolve release tag
         run: |
           set -euo pipefail
           TAG=""
-          
-          # 1. If triggered by git tag push
-          if [ "${{ github.ref_type }}" = "tag" ]; then
+
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
             TAG="${{ github.ref_name }}"
           fi
 
-          # 2. Try to get latest tag from git history
-          if [ -z "$TAG" ]; then
-            TAG=$(git describe --tags --abbrev=0 2>/dev/null || git tag --sort=-v:refname | head -n 1 || true)
+          if [[ -z "${TAG}" ]]; then
+            TAG="$(git describe --tags --abbrev=0 2>/dev/null || git tag --sort=-v:refname | head -n 1 || true)"
           fi
 
-          # 3. Fallback: generate a date-based tag if no tag exists
-          if [ -z "$TAG" ]; then
+          if [[ -z "${TAG}" ]]; then
             DATE_TAG="v$(date +'%Y.%m.%d')-build${GITHUB_RUN_NUMBER}"
             echo ">>> No tags found in repository. Creating automatic fallback tag: ${DATE_TAG}"
             TAG="${DATE_TAG}"
           fi
 
           echo "Target Release Tag: ${TAG}"
-          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=${TAG}" >> "${GITHUB_ENV}"
 
       - name: Set up JDK
         uses: actions/setup-java@v4
@@ -123,7 +115,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.22'
+          go-version: '1.26.9'
           cache-dependency-path: |
             third_party/StormDNS/go.sum
             third_party/CottenDns/go.sum
@@ -201,6 +193,7 @@ jobs:
           mkdir -p dist
 
           shopt -s nullglob
+          declare -A abi_codes=([universal]=0 [armeabi-v7a]=1 [arm64-v8a]=2 [x86]=3 [x86_64]=4)
           unsigned_apks=(app/build/outputs/apk/release/*-release-unsigned.apk)
           if (( ${#unsigned_apks[@]} == 0 )); then
             echo "::error::No unsigned release APKs found."
@@ -222,11 +215,15 @@ jobs:
               --out "${signed_apk}" \
               "${aligned_apk}"
             "${BUILD_TOOLS_DIR}/apksigner" verify --verbose "${signed_apk}"
+            expected_version_code=$((GITHUB_RUN_NUMBER * 10 + abi_codes[$abi_name]))
+            badging="$("${BUILD_TOOLS_DIR}/aapt" dump badging "${signed_apk}")"
+            grep -Fq "versionCode='$expected_version_code'" <<< "${badging}"
+            if [[ "${abi_name}" != "universal" ]]; then
+              grep -Eq "^native-code: '${abi_name}'[[:space:]]*$" <<< "${badging}"
+            fi
           done
 
-          if [[ -f THIRD_PARTY_NOTICES.md ]]; then
-            cp THIRD_PARTY_NOTICES.md "dist/WhiteDNS-${TAG_NAME}-THIRD_PARTY_NOTICES.md"
-          fi
+          cp THIRD_PARTY_NOTICES.md "dist/WhiteDNS-${TAG_NAME}-THIRD_PARTY_NOTICES.md"
           (cd dist && shasum -a 256 * > SHA256SUMS.txt)
 
       - name: Verify packaged Soar cores
@@ -251,17 +248,17 @@ jobs:
           if [[ -f "RELEASE-NOTES-${TAG_NAME#v}.md" ]]; then
             cp "RELEASE-NOTES-${TAG_NAME#v}.md" "${NOTES_FILE}"
           else
-            printf 'Automated WhiteDNS release %s. Synced with upstream.\n' "$TAG_NAME" > "$NOTES_FILE"
+            printf 'Automated WhiteDNS release %s. Synced with upstream.\n' "${TAG_NAME}" > "${NOTES_FILE}"
           fi
 
-          # Always flag as latest release targeting your personal repository
           release_flags=(--latest=true --repo "${TARGET_REPO}")
+          if [[ "${TAG_NAME}" =~ (alpha|beta|rc) ]]; then
+            release_flags=(--prerelease --latest=false --repo "${TARGET_REPO}")
+          fi
 
-          # Ensure the tag is pushed to your personal repository remote
           git tag "${TAG_NAME}" -f
           git push origin "${TAG_NAME}" --force || true
 
-          # Check and publish strictly to your own repository
           if gh release view "${TAG_NAME}" --repo "${TARGET_REPO}" >/dev/null 2>&1; then
             echo ">>> Updating existing release in ${TARGET_REPO}..."
             gh release edit "${TAG_NAME}" "${release_flags[@]}"
